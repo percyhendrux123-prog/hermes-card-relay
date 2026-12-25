@@ -81,6 +81,14 @@ def test_not_kanban_platform_or_subagent_session():
     assert tool(r, sid="sub") is None
 
 
+def test_cli_platform_kanban_worker_relays():
+    # Hermes >= 1.1.0 runs Kanban workers with platform="cli" (source="kanban").
+    r, _, _ = mk()
+    api(r, 130_000, sid="w1", platform="cli")
+    out = tool(r, sid="w1")
+    assert out is not None and "T1hd1 · RELAY" in out
+
+
 def test_hop_counts_and_resume_note():
     r, calls, _ = mk(comments=["T1hd1 · RELAY\nDone: x", "T1hd2 · RELAY\nNext step: y"])
     api(r, 10_000)

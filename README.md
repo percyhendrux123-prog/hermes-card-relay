@@ -42,7 +42,8 @@ and the documented `hermes kanban` CLI. No Hermes internals are imported; `reque
 library only.
 
 The hooks only act in processes that have `HERMES_KANBAN_TASK` set (dispatcher-spawned workers),
-and only on the `kanban` platform session. Chats, cron runs and delegate children are untouched.
+and only on the `kanban` platform session (on Hermes 1.1.0+ Kanban workers report `platform="cli"`
+with `source="kanban"`, so both `kanban` and `cli` are accepted). Chats, cron runs and delegate children are untouched.
 
 ## Install
 

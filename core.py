@@ -25,6 +25,10 @@ MARK = "[card-relay]"
 RELAY_RE = re.compile(r"hd(\d+) · RELAY(-CAP)?\b")
 TEST_RE = re.compile(r"^\s*card-relay-test-budget:\s*(\d+)\s*$", re.M)
 TERMINAL_TOOLS = frozenset({"kanban_complete", "kanban_block", "kanban_request_review"})
+# Hermes 1.1.0 launches Kanban worker sessions with platform="cli" and source="kanban"
+# (gateway/session_kanban.py); earlier releases used "kanban". The hook is only registered
+# in dispatcher-spawned workers (HERMES_KANBAN_TASK set), so "cli" is unambiguous here.
+KANBAN_WORKER_PLATFORMS = frozenset({"kanban", "cli"})
 
 
 @dataclass
@@ -183,7 +187,7 @@ class Relay:
             return None
         with self.lock:
             st = self.s.get(session_id)
-            if not st or st["platform"] != "kanban" or st["done"]:
+            if not st or st["platform"] not in KANBAN_WORKER_PLATFORMS or st["done"]:
                 return None
             args = args if isinstance(args, dict) else {}
             if tool_name in TERMINAL_TOOLS:
