@@ -1,15 +1,16 @@
-"""card-relay core: a kanban worker near its context limit hands off on the card and is re-queued.
+"""card-relay core: a kanban worker near its context limit hands off on the card and parks it.
 
-Pure logic; the Hermes wiring is in ``__init__.py``. Board access goes through small callables so
-tests can fake them.
+Pure logic; the Hermes wiring is in ``__init__.py``. Board access goes through a small callable so
+tests can fake it.
 
 Flow (one worker process = one session, one long turn):
 1. pre/post_api_request keep the live input-token count and the model's context length.
 2. transform_tool_result: once the count passes the limit, the next tool result gets the relay
    instruction appended (a kanban worker has no second user turn, so pre_llm_call cannot reach it).
-3. The worker finishes the step it is on and posts one comment ``<CODE>hd<N> · RELAY`` with
-   Done / Open / Next / Files. When that kanban_comment succeeds, a detached helper (requeue.py)
-   reclaims the card: the run closes as ``reclaimed`` and the dispatcher starts a fresh session.
+3. The worker finishes the step it is on, posts one comment ``<CODE>hd<N> · RELAY`` with
+   Done / Open / Next / Files, then calls kanban_block. The plugin itself never changes the board:
+   ``hermes kanban reclaim`` takes no run id, while a worker's own kanban_block checks it in the
+   same database write.
 4. A fresh session on a card that already has RELAY comments gets a one-line pointer to the latest.
 5. After ``max_hops`` relays the worker writes ``RELAY-CAP`` and blocks the card instead.
 """
@@ -68,15 +69,14 @@ class Settings:
                    max_hops=g("max_hops", int), nudge_every=max(1, g("nudge_every", int)))
 
 
-def parse_show(raw) -> tuple[str, str, list[str], str]:
-    """``kanban_show`` tool output -> (title, body, [comment bodies], current run id)."""
+def parse_show(raw) -> tuple[str, str, list[str]]:
+    """``kanban_show`` tool output -> (title, body, [comment bodies])."""
     d = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(d, dict) or not isinstance(d.get("task"), dict):
         raise RuntimeError("kanban_show returned no task")  # never repeat card text into the log
     t = d["task"]
     comments = [str(c.get("body") or "") for c in (d.get("comments") or []) if isinstance(c, dict)]
-    run = t.get("current_run_id")
-    return (t.get("title") or "", t.get("body") or "", comments, "" if run is None else str(run))
+    return t.get("title") or "", t.get("body") or "", comments
 
 
 def card_code(title: str, task_id: str) -> str:
@@ -94,6 +94,12 @@ def last_hop(comments: list[str]) -> int:
     return n
 
 
+def park_step(code: str, hop: int) -> str:
+    return (f"call kanban_block with kind=needs_input and reason \"card relay {code}hd{hop}: handoff is the "
+            "RELAY comment; unblock to continue in a fresh session\". The card is not re-queued "
+            "automatically. Make no other tool call; then reply with one line.")
+
+
 def relay_instruction(code: str, hop: int, task_id: str, why: str) -> str:
     return (
         f"\n\n{MARK} This session is near its context limit ({why}). Do not start new work. "
@@ -106,9 +112,7 @@ def relay_instruction(code: str, hop: int, task_id: str, why: str) -> str:
         "Next step: the single next action, concrete enough to start without re-reading.\n"
         "Files+SHAs: files changed, commits, branches, anything uncommitted.\n"
         "Never put secret values in it. That comment is the handoff: do not promise or write a "
-        "separate handoff file. After the comment succeeds this session is stopped and the card "
-        "is re-queued automatically; a fresh session continues from your comment. Make no tool "
-        "call after it; reply with one line."
+        f"separate handoff file. After the comment succeeds, {park_step(code, hop)}"
     )
 
 
@@ -132,12 +136,10 @@ def resume_note(code: str, prev: int) -> str:
 class Relay:
     def __init__(self, settings_fn: Callable[[], Settings], task_id: str,
                  card_fn: Callable[[str], tuple[str, str, list[str]]],
-                 requeue_fn: Callable[[str, str, int], None],
                  log_fn: Callable[..., None] = lambda *a, **k: None):
         self.settings_fn = settings_fn
         self.task_id = task_id
         self.card_fn = card_fn          # task_id -> (title, body, [comment bodies])
-        self.requeue_fn = requeue_fn    # (task_id, reason, hop)
         self.log = log_fn
         self.lock = threading.RLock()
         self.s: dict[str, dict] = {}
@@ -214,8 +216,8 @@ class Relay:
                 return None
             title, _body, comments = card
             code = card_code(title, self.task_id)
-            # A RELAY comment on our own card: hand off and re-queue.
-            if tool_name == "kanban_comment" and st["armed"]:
+            # A RELAY comment on our own card: the handoff is written, the worker parks the card.
+            if tool_name == "kanban_comment" and st["armed"] and not st.get("relayed"):
                 body = str(args.get("body") or "")
                 tid = str(args.get("task_id") or self.task_id)
                 m = relay_marker(body)
@@ -224,19 +226,16 @@ class Relay:
                     if hop > s.max_hops:
                         return result + cap_instruction(code, hop, self.task_id, st["why"], s.max_hops)
                     if int(m.group(1)) != hop:  # a repeated number would never reach the cap
-                        return result + (f"\n\n{MARK} Not re-queued: post the handoff again with the first "
+                        return result + (f"\n\n{MARK} Wrong first line: post the handoff again with the first "
                                          f"line exactly `{code}hd{hop} · RELAY`.")
-                    st["done"] = True
-                    reason = f"card-relay {code}hd{hop}: handoff on card, fresh session continues"
-                    try:
-                        self.requeue_fn(self.task_id, reason, hop)
-                    except Exception as e:
-                        self.log("requeue_launch_failed", error=str(e))
-                        return result + f"\n\n{MARK} Re-queue could not start ({e}). Close or block the card normally."
+                    st["relayed"] = True
                     self.log("relayed", task=self.task_id, hop=hop, tokens=st["tokens"])
-                    return result + (f"\n\n{MARK} Handoff recorded. The card is being re-queued and this "
-                                     "session stopped. Make no more tool calls; reply with one line.")
+                    return result + f"\n\n{MARK} Handoff recorded. Now {park_step(code, hop)}"
                 return None
+            if st.get("relayed"):  # handed off but not parked yet: repeat only the last step
+                st["since"] += 1
+                return None if st["since"] % s.nudge_every else (
+                    result + f"\n\n{MARK} The handoff is on the card. Now {park_step(code, st['hop'])}")
             prev = last_hop(comments)
             note = ""
             if prev and not st["noted"]:

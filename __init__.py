@@ -1,24 +1,20 @@
-"""card-relay: kanban workers near the context limit hand off on the card and re-queue.
+"""card-relay: kanban workers near the context limit hand off on the card and park it.
 
-Public surfaces only: hooks via ``ctx.register_hook``, settings via ``ctx.get_config``, the card is
-read with the ``kanban_show`` tool through ``ctx.dispatch_tool``, and the re-queue is the documented
-``hermes kanban show --json`` / ``hermes kanban reclaim`` CLI, run by a detached helper (requeue.py).
+Public surfaces only: hooks via ``ctx.register_hook``, settings via ``ctx.get_config``, and the card is
+read with the ``kanban_show`` tool through ``ctx.dispatch_tool``. The plugin starts no process and never
+changes the board.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
-import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 
 from .core import Relay, Settings, parse_show
 
 logger = logging.getLogger(__name__)
-HERE = Path(__file__).resolve().parent
 
 
 def _data_dir() -> Path:
@@ -39,33 +35,14 @@ def _log(event: str, **kw) -> None:
 
 def register(ctx):
     task_id = os.environ.get("HERMES_KANBAN_TASK", "")
-    # This worker's own run. The card's current run can already belong to a replacement worker.
-    run = {"id": os.environ.get("HERMES_KANBAN_RUN_ID", "")}
 
     def card(tid: str):
-        title, body, comments, run_id = parse_show(ctx.dispatch_tool("kanban_show", {"task_id": tid}))
-        if run_id and not run["id"]:
-            run["id"] = run_id
-        return title, body, comments
-
-    def requeue(tid: str, reason: str, hop: int) -> None:
-        hermes = shutil.which("hermes")
-        if not hermes:
-            raise RuntimeError("hermes CLI not found on PATH")
-        if not run["id"]:
-            raise RuntimeError("current run id unknown")
-        d = _data_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, CARD_RELAY_HERMES=hermes)
-        with open(d / "helper.out", "ab") as out:
-            subprocess.Popen([sys.executable, str(HERE / "requeue.py"), tid, run["id"], str(hop), reason],
-                             env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                             start_new_session=True, close_fds=True)
+        return parse_show(ctx.dispatch_tool("kanban_show", {"task_id": tid}))
 
     def settings() -> Settings:
         return Settings.from_getter(lambda k, d: ctx.get_config(k, d))
 
-    relay = Relay(settings, task_id, card, requeue, _log)
+    relay = Relay(settings, task_id, card, _log)
 
     def wrap(fn):
         def h(**kw):

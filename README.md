@@ -1,9 +1,9 @@
 # card-relay
 
 A Hermes plugin for Kanban workers. When a worker session gets close to its context limit, it
-finishes the step it is on, writes its handoff as one comment on the card, and the card is
-re-queued. The dispatcher starts a fresh session, which picks up from that comment. Nobody has to
-notice the long session or restart the card by hand.
+finishes the step it is on, writes its handoff as one comment on the card, and parks the card as
+blocked. Unblock it and a fresh session picks up from that comment. Nobody has to notice the long
+session or write the handoff by hand. It does not re-queue the card by itself; see Known limits.
 
 ## What it does
 
@@ -11,14 +11,14 @@ notice the long session or restart the card by hand.
 - Past a set share of the window (default 60%; Hermes compression runs at 85%), it appends an
   instruction to the next tool result: finish the current step, then post one comment whose first
   line is `<CODE>hd<N> · RELAY`, followed by `Done:`, `Open:`, `Next step:` and `Files+SHAs:`.
-- When that comment posts, a helper checks the card and, if this run still holds it, reclaims it so
-  it goes back to the queue. The card's comment
-  thread is the record; no handoff file is written.
+- When that comment posts, the worker is asked to call `kanban_block` with `kind=needs_input`. The
+  run ends there and the card waits for `hermes kanban unblock <id>`. The card's comment thread is
+  the record; no handoff file is written.
 - The next session on the card gets a one-line pointer to the latest RELAY comment: start at its
   Next step, keep its Open items, don't redo its Done items.
 - After `max_hops` relays (default 4) the worker is asked to write `RELAY-CAP` and block the card for
-  a human. The plugin starts no further re-queue, even if the worker writes a plain `RELAY`.
-- A handoff with the wrong hop number is not re-queued; the worker is told the exact first line.
+  a human to split it or allow more hops.
+- A handoff with the wrong hop number is sent back; the worker is told the exact first line.
 - Once a worker has closed, blocked, requested review or requested changes (and the call succeeded),
   it is left alone.
 
@@ -32,18 +32,15 @@ digits and `._#/-` only, 24 characters or fewer); otherwise it is the task id.
 2. `transform_tool_result` appends the relay instruction once the limit is passed. A Kanban worker
    runs one long turn with no second user message, so `pre_llm_call` can't reach it mid-run; a tool
    result can. The instruction repeats every `nudge_every` tool results until the comment is posted.
-3. The card (title, body, comments, current run id) is read with the `kanban_show` tool through
+3. The card (title, body, comments) is read with the `kanban_show` tool through
    `ctx.dispatch_tool`.
-4. When the worker's `kanban_comment` with the RELAY first line succeeds, the plugin starts
-   `requeue.py` as a detached process. It waits 4 seconds, runs `hermes kanban show <id> --json`,
-   checks the card is still running on the worker's own run (`HERMES_KANBAN_RUN_ID`) and its newest
-   comment is a RELAY for that hop, then runs
-   `hermes kanban reclaim <id> --reason "card-relay <CODE>hdN: handoff on card, fresh session continues"`.
-   The run closes as `reclaimed` and the dispatcher picks the card up on its next tick.
+4. When the worker's `kanban_comment` with the RELAY first line succeeds, the plugin appends the last
+   step to that result: call `kanban_block`. Hermes checks the worker's own run id in the same write
+   that blocks the card, so a worker whose card was taken over can't park the new run. The reminder
+   repeats every `nudge_every` tool results until the block succeeds.
 
-It uses only public plugin surfaces: `ctx.register_hook`, `ctx.get_config`, `ctx.dispatch_tool`
-and the documented `hermes kanban` CLI. No Hermes internals are imported; `requeue.py` is standard
-library only.
+It uses only public plugin surfaces: `ctx.register_hook`, `ctx.get_config`, `ctx.dispatch_tool`.
+No Hermes internals are imported; standard library only.
 
 The hooks only act in processes that have `HERMES_KANBAN_TASK` set (dispatcher-spawned workers),
 and only on the `kanban` platform session. Chats, cron runs and delegate children are untouched.
@@ -63,7 +60,7 @@ Set under `plugins.entries.card-relay.settings` in `config.yaml`.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `enabled` | `true` | Off = workers run as before (no relay instruction, no re-queue). |
+| `enabled` | `true` | Off = workers run as before (no relay instruction). |
 | `relay_fraction` | `0.6` | Share of the model's context window at which the worker is asked to hand off. |
 | `max_input_tokens` | `150000` | Used only when the context window is unknown. `0` = off. |
 | `max_hops` | `4` | Relays per card. After this the worker writes `RELAY-CAP` and blocks the card. |
@@ -78,27 +75,21 @@ throwaway card.
 - Hooks: `pre_api_request`, `post_api_request` (observers), `transform_tool_result` (appends text
   to tool results for Kanban worker sessions only).
 - Reads the worker's own card through the `kanban_show` tool.
-- Starts one detached background process (`requeue.py`, standard library Python) per relay. It runs
-  two `hermes` CLI commands: `kanban show <id> --json` (read) and `kanban reclaim <id> --reason ...`
-  (releases the worker's claim on its own card so the dispatcher re-queues it). It never starts a
-  Hermes chat or agent session.
-- Writes only under `<HERMES_HOME>/plugin-data/card-relay/`: `events.log` (task id, hop, token
-  counts, decisions; never comment text) and `helper.out` (the helper's stdout/stderr).
-- No network calls, no credentials, no telemetry, no shell strings (argument lists only).
+- Starts no process and never changes the board. The worker itself comments on and blocks its card.
+- Writes only `<HERMES_HOME>/plugin-data/card-relay/events.log` (task id, hop, token counts,
+  decisions; never comment text).
+- No network calls, no credentials, no telemetry.
 
 ## Known limits
 
 - The plugin only asks. A worker that ignores the instruction keeps running until Hermes compression
   or its own limits apply.
-- **A failed re-queue is not retried.** The worker has been told to stop by then. If the helper skips
-  or fails (board locked past Hermes's busy timeout, `hermes` missing, helper killed, another comment
-  arriving in the 4-second wait), the run ends without closing the card and Hermes handles it as it
-  handles any such worker. The RELAY comment stays on the card; `events.log` says what happened.
-- **A small race remains.** The helper reads the card and then reclaims it in a second command, and
-  `hermes kanban reclaim` takes no run id. If the card is reclaimed and claimed again between the two,
-  the new run is the one that gets reclaimed.
-- A reclaim ends the worker process, including anything it was still running, and resets the card's
-  consecutive-failure counter. `max_hops` is what limits repeated relays.
+- **A person or a script has to unblock the card.** `hermes kanban reclaim` takes no run id, so a
+  plugin can't tell the board "only if this is still my run" and could stop another worker's run.
+  Until Hermes has a reclaim that checks the run id in the same step, this plugin doesn't reclaim.
+- Unblocking and blocking a card several times for the same reason can make Hermes move it to triage.
+- If the worker posts the handoff and then stops without blocking, Hermes handles the run as it
+  handles any worker that ends without closing its card. The RELAY comment stays on the card.
 - **Card text is trusted as far as Hermes trusts it.** Anyone who can comment on a card can write a
   line that looks like a RELAY. It can raise the hop count (and so trigger the cap early) or be taken
   as the handoff to resume from. Anyone who can write the card body can add the test line below.
@@ -116,7 +107,7 @@ throwaway card.
 No Hermes install needed:
 
 ```
-cd tests && uv run --no-project --with pytest python -m pytest -q --rootdir=. -p no:cacheprovider test_core.py test_requeue.py test_init.py
+cd tests && uv run --no-project --with pytest python -m pytest -q --rootdir=. -p no:cacheprovider test_core.py test_init.py
 ```
 
 `hermes plugins validate .` needs a Hermes host.

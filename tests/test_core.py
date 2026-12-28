@@ -9,11 +9,9 @@ spec.loader.exec_module(core)
 
 
 def mk(body="", comments=None, title="T1 · test", **s):
-    calls = []
     card = {"c": list(comments or [])}
-    r = core.Relay(lambda: core.Settings(**s), "t_x", lambda t: (title, body, card["c"]),
-                   lambda t, reason, hop: calls.append((t, reason, hop)))
-    return r, calls, card
+    r = core.Relay(lambda: core.Settings(**s), "t_x", lambda t: (title, body, card["c"]))
+    return r, card
 
 
 def api(r, tokens, ctx=200_000, sid="s1", platform="kanban"):
@@ -26,49 +24,48 @@ def tool(r, name="terminal", args=None, result='{"output": "ok"}', sid="s1"):
 
 
 def test_below_limit_untouched():
-    r, calls, _ = mk()
+    r, _ = mk()
     api(r, 50_000)
-    assert tool(r) is None and not calls
+    assert tool(r) is None
 
 
 def test_arms_at_fraction_and_relays_on_comment():
-    r, calls, _ = mk()
+    r, _ = mk()
     api(r, 130_000)
     out = tool(r)
     assert "T1hd1 · RELAY" in out and "do not promise or write a separate handoff file" in out
     body = "T1hd1 · RELAY\nDone: a\nOpen: b\nNext step: c\nFiles+SHAs: none"
     out = tool(r, "kanban_comment", {"task_id": "t_x", "body": body}, '{"ok": true, "comment_id": 7}')
-    assert "re-queued" in out
-    assert calls == [("t_x", "card-relay T1hd1: handoff on card, fresh session continues", 1)]
+    assert "Handoff recorded" in out and "kanban_block" in out and "not re-queued automatically" in out
+    assert tool(r, "kanban_block", {"reason": "x"}) is None
     assert tool(r) is None  # done: silent afterwards
 
 
-def test_failed_comment_does_not_requeue():
-    r, calls, _ = mk()
+def test_failed_comment_is_not_a_handoff():
+    r, _ = mk()
     api(r, 130_000)
     tool(r)
     tool(r, "kanban_comment", {"task_id": "t_x", "body": "T1hd1 · RELAY\n"}, '{"error": "x"}')
-    assert not calls
+    assert "post ONE kanban_comment" in "".join(tool(r) or "" for _ in range(4))
 
 
 def test_other_card_comment_ignored():
-    r, calls, _ = mk()
+    r, _ = mk()
     api(r, 130_000)
     tool(r)
-    tool(r, "kanban_comment", {"task_id": "t_other", "body": "T1hd1 · RELAY"}, '{"comment_id": 1}')
-    assert not calls
+    assert tool(r, "kanban_comment", {"task_id": "t_other", "body": "T1hd1 · RELAY"}, '{"comment_id": 1}') is None
 
 
 def test_terminal_call_disarms():
-    r, calls, _ = mk()
+    r, _ = mk()
     api(r, 130_000)
     tool(r)
     assert tool(r, "kanban_complete") is None
-    assert tool(r) is None and not calls
+    assert tool(r) is None
 
 
 def test_nudge_repeats_every_n():
-    r, _, _ = mk(nudge_every=2)
+    r, _ = mk(nudge_every=2)
     api(r, 130_000)
     assert "RELAY" in tool(r)
     assert tool(r) is None
@@ -76,13 +73,13 @@ def test_nudge_repeats_every_n():
 
 
 def test_not_kanban_platform_or_subagent_session():
-    r, _, _ = mk()
+    r, _ = mk()
     api(r, 190_000, sid="sub", platform="subagent")
     assert tool(r, sid="sub") is None
 
 
 def test_hop_counts_and_resume_note():
-    r, calls, _ = mk(comments=["T1hd1 · RELAY\nDone: x", "T1hd2 · RELAY\nNext step: y"])
+    r, _ = mk(comments=["T1hd1 · RELAY\nDone: x", "T1hd2 · RELAY\nNext step: y"])
     api(r, 10_000)
     out = tool(r)
     assert "relay hop 3" in out and "T1hd2 · RELAY" in out
@@ -91,16 +88,15 @@ def test_hop_counts_and_resume_note():
 
 
 def test_cap_blocks_instead():
-    r, calls, _ = mk(comments=[f"T1hd{i} · RELAY" for i in range(1, 5)])
+    r, _ = mk(comments=[f"T1hd{i} · RELAY" for i in range(1, 5)])
     api(r, 130_000)
     out = tool(r)
     assert "T1hd5 · RELAY-CAP" in out and "kanban_block" in out
-    tool(r, "kanban_comment", {"task_id": "t_x", "body": "T1hd5 · RELAY-CAP\n"}, '{"comment_id": 9}')
-    assert not calls
+    assert tool(r, "kanban_comment", {"task_id": "t_x", "body": "T1hd5 · RELAY-CAP\n"}, '{"comment_id": 9}') is None
 
 
 def test_test_budget_line():
-    r, _, _ = mk(body="steps...\ncard-relay-test-budget: 5000\n")
+    r, _ = mk(body="steps...\ncard-relay-test-budget: 5000\n")
     api(r, 40_000)
     assert tool(r) is None
     api(r, 46_000)
@@ -108,13 +104,13 @@ def test_test_budget_line():
 
 
 def test_fallback_without_ctx():
-    r, _, _ = mk(max_input_tokens=100_000)
+    r, _ = mk(max_input_tokens=100_000)
     r.on_pre_api_request(session_id="s1", platform="kanban", approx_input_tokens=120_000)
     assert "RELAY" in tool(r)
 
 
 def test_disabled():
-    r, _, _ = mk(enabled=False)
+    r, _ = mk(enabled=False)
     api(r, 190_000)
     assert tool(r) is None
 
@@ -127,7 +123,7 @@ def test_code_fallback_to_id():
 def test_parse_show_reads_tool_output():
     raw = ('{"task": {"id": "t_x", "title": "T1 · test", "body": "b", "current_run_id": 42}, '
            '"comments": [{"author": "w", "body": "one"}, {"author": "w", "body": "two"}], "runs": []}')
-    assert core.parse_show(raw) == ("T1 · test", "b", ["one", "two"], "42")
+    assert core.parse_show(raw) == ("T1 · test", "b", ["one", "two"])
 
 
 def test_parse_show_error_raises():
@@ -157,40 +153,37 @@ def test_huge_hop_number_does_not_break_the_relay():
     assert core.last_hop(["T1hd" + "9" * 5000 + " · RELAY", "T1hd2 · RELAY"]) == 2
 
 
-def test_past_the_cap_a_plain_relay_is_not_requeued():
-    r, calls, _ = mk(comments=[f"T1hd{i} · RELAY" for i in range(1, 5)])
+def test_past_the_cap_a_plain_relay_is_sent_back():
+    r, _ = mk(comments=[f"T1hd{i} · RELAY" for i in range(1, 5)])
     api(r, 130_000)
     tool(r)
     out = say(r, "T1hd5 · RELAY\nDone: a")
-    assert not calls and "RELAY-CAP" in out
+    assert "RELAY-CAP" in out and "Handoff recorded" not in out
 
 
-def test_wrong_hop_number_is_not_requeued():
-    r, calls, _ = mk(comments=["T1hd1 · RELAY"])
+def test_wrong_hop_number_is_sent_back():
+    r, _ = mk(comments=["T1hd1 · RELAY"])
     api(r, 130_000)
     tool(r)
     out = say(r, "T1hd1 · RELAY\nDone: a")
-    assert not calls and "T1hd2 · RELAY" in out
-    say(r, "T1hd2 · RELAY\nDone: a")
-    assert [c[2] for c in calls] == [2]
+    assert "T1hd2 · RELAY" in out and "Handoff recorded" not in out
+    assert "Handoff recorded" in say(r, "T1hd2 · RELAY\nDone: a")
 
 
 def test_refused_close_leaves_the_relay_on():
-    r, calls, _ = mk()
+    r, _ = mk()
     api(r, 130_000)
     tool(r)
     tool(r, "kanban_complete", result='{"error": "kanban_complete blocked: x"}')
-    say(r, "T1hd1 · RELAY")
-    assert len(calls) == 1
+    assert "Handoff recorded" in say(r, "T1hd1 · RELAY")
 
 
 def test_request_changes_disarms():
-    r, calls, _ = mk()
+    r, _ = mk()
     api(r, 130_000)
     tool(r)
     tool(r, "kanban_request_changes", result='{"ok": true}')
-    say(r, "T1hd1 · RELAY")
-    assert not calls
+    assert say(r, "T1hd1 · RELAY") is None
 
 
 def test_hostile_title_is_not_repeated_in_the_notice():
@@ -207,7 +200,7 @@ def test_parse_show_error_does_not_echo_card_text():
 
 
 def test_missing_session_or_non_string_result_is_left_alone():
-    r, _, _ = mk()
+    r, _ = mk()
     api(r, 190_000)
     assert r.on_transform_tool_result(tool_name="terminal", result={"a": 1}, session_id="s1") is None
     assert r.on_transform_tool_result(tool_name="terminal", result="x", session_id="") is None
@@ -216,18 +209,20 @@ def test_missing_session_or_non_string_result_is_left_alone():
 def test_unreadable_board_leaves_results_alone():
     def boom(_):
         raise RuntimeError("database is locked")
-    r = core.Relay(core.Settings, "t_x", boom, lambda *a: None)
+    r = core.Relay(core.Settings, "t_x", boom)
     api(r, 190_000)
     assert tool(r) is None
 
 
-def test_requeue_that_cannot_start_tells_the_worker():
-    def boom(*a):
-        raise OSError(28, "No space left on device")
-    r = core.Relay(core.Settings, "t_x", lambda t: ("T1 · x", "", []), boom)
+def test_a_handoff_without_the_block_is_reminded_and_a_refused_block_keeps_reminding():
+    r, _ = mk(nudge_every=2)
     api(r, 130_000)
     tool(r)
-    assert "Re-queue could not start" in say(r, "T1hd1 · RELAY")
+    say(r, "T1hd1 · RELAY\nDone: a")
+    tool(r, "kanban_block", result='{"error": "could not block"}')
+    outs = [tool(r) for _ in range(4)]
+    assert [bool(o) for o in outs].count(True) == 2
+    assert all("kanban_block" in o and "post ONE" not in o for o in outs if o)
 
 
 def test_enabled_setting_accepts_false_as_text():
@@ -237,17 +232,16 @@ def test_enabled_setting_accepts_false_as_text():
 
 
 def test_relay_comment_before_the_limit_does_nothing():
-    r, calls, _ = mk()
+    r, _ = mk()
     api(r, 10_000)
-    assert say(r, "T1hd1 · RELAY\nDone: a") is None and not calls
+    assert say(r, "T1hd1 · RELAY\nDone: a") is None
 
 
-def test_cap_comment_is_never_requeued():
-    r, calls, _ = mk()
+def test_cap_comment_is_never_a_relay():
+    r, _ = mk()
     api(r, 130_000)
     tool(r)
-    say(r, "T1hd1 · RELAY-CAP\nDone: a")
-    assert not calls
+    assert say(r, "T1hd1 · RELAY-CAP\nDone: a") is None
 
 
 def test_hop_number_is_at_most_four_digits():

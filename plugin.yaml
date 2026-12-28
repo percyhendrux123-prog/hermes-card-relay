@@ -1,12 +1,12 @@
 name: card-relay
 label: Card Relay
-version: 0.1.1
+version: 0.2.0
 manifest_version: 2
 api_version: 1
 description: >
   A kanban worker near its context limit finishes the step it is on, writes its handoff as one card
-  comment (<CODE>hdN · RELAY: Done / Open / Next step / Files+SHAs), and the card is re-queued for a
-  fresh session automatically. Loads only in kanban worker processes.
+  comment (<CODE>hdN · RELAY: Done / Open / Next step / Files+SHAs), and parks the card. Unblock it and
+  a fresh session continues from that comment. Loads only in kanban worker processes.
 author: P. K. Stewart (Deploy Axiom)
 license: MIT
 homepage: https://github.com/percyhendrux123-prog/hermes-card-relay
@@ -22,7 +22,7 @@ config_schema:
     type: bool
     default: true
     label: On
-    description: Off = workers run as before (no relay instruction, no re-queue).
+    description: Off = workers run as before (no relay instruction).
   relay_fraction:
     type: float
     default: 0.6
