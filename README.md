@@ -11,16 +11,19 @@ notice the long session or restart the card by hand.
 - Past a set share of the window (default 60%; Hermes compression runs at 85%), it appends an
   instruction to the next tool result: finish the current step, then post one comment whose first
   line is `<CODE>hd<N> · RELAY`, followed by `Done:`, `Open:`, `Next step:` and `Files+SHAs:`.
-- When that comment posts, the card is reclaimed and goes back to the queue. The card's comment
+- When that comment posts, a helper checks the card and, if this run still holds it, reclaims it so
+  it goes back to the queue. The card's comment
   thread is the record; no handoff file is written.
 - The next session on the card gets a one-line pointer to the latest RELAY comment: start at its
   Next step, keep its Open items, don't redo its Done items.
-- After `max_hops` relays (default 4) the worker writes `RELAY-CAP` and blocks the card for a human
-  instead of relaying again.
-- A worker that closes, blocks or requests review on its card is left alone.
+- After `max_hops` relays (default 4) the worker is asked to write `RELAY-CAP` and block the card for
+  a human. The plugin starts no further re-queue, even if the worker writes a plain `RELAY`.
+- A handoff with the wrong hop number is not re-queued; the worker is told the exact first line.
+- Once a worker has closed, blocked, requested review or requested changes (and the call succeeded),
+  it is left alone.
 
-`<CODE>` is the first word of the card title when the title looks like `CODE · title` (no spaces,
-24 characters or fewer); otherwise it is the task id.
+`<CODE>` is the first word of the card title when the title looks like `CODE · title` (letters,
+digits and `._#/-` only, 24 characters or fewer); otherwise it is the task id.
 
 ## How
 
@@ -33,7 +36,8 @@ notice the long session or restart the card by hand.
    `ctx.dispatch_tool`.
 4. When the worker's `kanban_comment` with the RELAY first line succeeds, the plugin starts
    `requeue.py` as a detached process. It waits 4 seconds, runs `hermes kanban show <id> --json`,
-   checks the card is still running on the same run and its newest comment is that RELAY, then runs
+   checks the card is still running on the worker's own run (`HERMES_KANBAN_RUN_ID`) and its newest
+   comment is a RELAY for that hop, then runs
    `hermes kanban reclaim <id> --reason "card-relay <CODE>hdN: handoff on card, fresh session continues"`.
    The run closes as `reclaimed` and the dispatcher picks the card up on its next tick.
 
@@ -82,24 +86,40 @@ throwaway card.
   counts, decisions; never comment text) and `helper.out` (the helper's stdout/stderr).
 - No network calls, no credentials, no telemetry, no shell strings (argument lists only).
 
-## Not covered
+## Known limits
 
-- A worker that ignores the instruction keeps running until Hermes compression or its own limits
-  apply; the plugin only asks.
-- If the RELAY comment is followed by another comment within the 4-second wait, the helper skips
-  the reclaim (newest comment is no longer the RELAY) and logs `skip_no_relay_comment`. The card
-  then runs on as normal.
-- The re-queue depends on the `hermes` CLI being on the worker's `PATH`. If it isn't, the worker is
-  told the re-queue couldn't start and to close or block the card normally.
+- The plugin only asks. A worker that ignores the instruction keeps running until Hermes compression
+  or its own limits apply.
+- **A failed re-queue is not retried.** The worker has been told to stop by then. If the helper skips
+  or fails (board locked past Hermes's busy timeout, `hermes` missing, helper killed, another comment
+  arriving in the 4-second wait), the run ends without closing the card and Hermes handles it as it
+  handles any such worker. The RELAY comment stays on the card; `events.log` says what happened.
+- **A small race remains.** The helper reads the card and then reclaims it in a second command, and
+  `hermes kanban reclaim` takes no run id. If the card is reclaimed and claimed again between the two,
+  the new run is the one that gets reclaimed.
+- A reclaim ends the worker process, including anything it was still running, and resets the card's
+  consecutive-failure counter. `max_hops` is what limits repeated relays.
+- **Card text is trusted as far as Hermes trusts it.** Anyone who can comment on a card can write a
+  line that looks like a RELAY. It can raise the hop count (and so trigger the cap early) or be taken
+  as the handoff to resume from. Anyone who can write the card body can add the test line below.
+- A card title that changes between sessions does not reset the hop count.
+- If the board cannot be read, or a hook fails or is timed out by Hermes, the worker carries on with
+  no relay.
 - Approvals and in-memory state from the old session don't carry over; the comment is the whole
   handoff.
+- The plugin does not scan the handoff for secrets; the instruction only tells the worker to leave
+  them out.
+- Tested on macOS with Hermes 1.1.1. Older Hermes versions are not tested.
 
 ## Tests
 
+No Hermes install needed:
+
 ```
-cd tests && uv run --no-project --with pytest python -m pytest -q --rootdir=. -p no:cacheprovider test_core.py test_requeue.py
-hermes plugins validate .
+cd tests && uv run --no-project --with pytest python -m pytest -q --rootdir=. -p no:cacheprovider test_core.py test_requeue.py test_init.py
 ```
+
+`hermes plugins validate .` needs a Hermes host.
 
 ## License
 
