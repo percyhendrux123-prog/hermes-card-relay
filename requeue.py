@@ -44,7 +44,8 @@ def decide(show: dict, run_id: str, hop: int) -> str:
         return "skip_not_same_claim"
     comments = show.get("comments") or []
     last = (comments[-1].get("body") or "") if comments and isinstance(comments[-1], dict) else ""
-    if not re.search(rf"hd{hop} · RELAY\b", last.split("\n", 1)[0]):
+    line = last.strip().split("\n", 1)[0][:200].lstrip("`*#> \t")
+    if not re.match(rf"\S{{0,64}}?hd{hop} · RELAY(?![\w-])", line):
         return "skip_no_relay_comment"
     return "reclaim"
 

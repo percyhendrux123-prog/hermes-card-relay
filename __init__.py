@@ -39,11 +39,12 @@ def _log(event: str, **kw) -> None:
 
 def register(ctx):
     task_id = os.environ.get("HERMES_KANBAN_TASK", "")
-    run = {"id": ""}
+    # This worker's own run. The card's current run can already belong to a replacement worker.
+    run = {"id": os.environ.get("HERMES_KANBAN_RUN_ID", "")}
 
     def card(tid: str):
         title, body, comments, run_id = parse_show(ctx.dispatch_tool("kanban_show", {"task_id": tid}))
-        if run_id:
+        if run_id and not run["id"]:
             run["id"] = run_id
         return title, body, comments
 

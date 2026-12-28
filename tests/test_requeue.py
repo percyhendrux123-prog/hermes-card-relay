@@ -62,3 +62,34 @@ def test_main_skip_does_not_reclaim(tmp_path, monkeypatch):
 def test_main_logs_refused(tmp_path, monkeypatch):
     _, _, log = run_main(tmp_path, monkeypatch, show(), reclaim_rc=1)
     assert log == ["reclaim_refused"]
+
+
+def test_decide_does_not_reclaim_a_cap_comment():
+    assert rq.decide(show(last="T1hd1 · RELAY-CAP\nDone: a"), "2", 1) == "skip_no_relay_comment"
+
+
+def test_decide_wants_the_marker_at_the_start():
+    assert rq.decide(show(last="do not post T1hd1 · RELAY yet"), "2", 1) == "skip_no_relay_comment"
+
+
+def test_decide_skips_finished_blocked_and_empty_cards():
+    for status in ("done", "blocked", "review", "archived", None):
+        assert rq.decide(show(status=status), "2", 1) == "skip_not_same_claim"
+    assert rq.decide({}, "2", 1) == "skip_not_same_claim"
+
+
+def test_second_helper_after_the_reclaim_does_nothing(tmp_path, monkeypatch):
+    rc, calls, log = run_main(tmp_path, monkeypatch, show(status="ready", runs=((2, "reclaimed"),)))
+    assert rc == 0 and len(calls) == 1 and log == ["skip_not_same_claim"]
+
+
+def test_show_failure_does_not_reclaim(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    calls = []
+
+    def locked(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=1, stdout="", stderr="database is locked")
+
+    assert rq.main(["t_x", "2", "1", "r"], run=locked, sleep=lambda s: None) == 1
+    assert len(calls) == 1

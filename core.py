@@ -22,9 +22,26 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 MARK = "[card-relay]"
-RELAY_RE = re.compile(r"hd(\d+) · RELAY(-CAP)?\b")
-TEST_RE = re.compile(r"^\s*card-relay-test-budget:\s*(\d+)\s*$", re.M)
-TERMINAL_TOOLS = frozenset({"kanban_complete", "kanban_block", "kanban_request_review"})
+RELAY_RE = re.compile(r"\S{0,64}?hd(\d{1,4}) · RELAY(-CAP)?(?![\w-])")
+# Blanks only, never newlines: \s here made a card body full of blank lines take seconds to search.
+TEST_RE = re.compile(r"^[ \t]*card-relay-test-budget:[ \t]*(\d{1,9})[ \t\r]*$", re.M)
+TERMINAL_TOOLS = frozenset({"kanban_complete", "kanban_block", "kanban_request_review",
+                            "kanban_request_changes"})
+
+
+def relay_marker(body: str) -> Optional[re.Match]:
+    """The RELAY marker that opens a comment's first line, or None. A mention further in is not one."""
+    line = (body or "").strip().split("\n", 1)[0][:200]
+    return RELAY_RE.match(line.lstrip("`*#> \t"))
+
+
+def succeeded(result: str) -> bool:
+    """True when a kanban tool result is a JSON object without an ``error``."""
+    try:
+        d = json.loads(result)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(d, dict) and not d.get("error")
 
 
 @dataclass
@@ -55,7 +72,7 @@ def parse_show(raw) -> tuple[str, str, list[str], str]:
     """``kanban_show`` tool output -> (title, body, [comment bodies], current run id)."""
     d = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(d, dict) or not isinstance(d.get("task"), dict):
-        raise RuntimeError(f"kanban_show returned no task: {str(raw)[:200]}")
+        raise RuntimeError("kanban_show returned no task")  # never repeat card text into the log
     t = d["task"]
     comments = [str(c.get("body") or "") for c in (d.get("comments") or []) if isinstance(c, dict)]
     run = t.get("current_run_id")
@@ -64,13 +81,15 @@ def parse_show(raw) -> tuple[str, str, list[str], str]:
 
 def card_code(title: str, task_id: str) -> str:
     head = (title or "").split(" · ", 1)[0].strip()
-    return head if head and len(head) <= 24 and " " not in head else task_id
+    # The code is repeated inside the instruction to the worker: letters, digits and ._#/- only.
+    return head if re.fullmatch(r"[\w.#/-]{1,24}", head) else task_id
 
 
 def last_hop(comments: list[str]) -> int:
     n = 0
     for body in comments:
-        for m in RELAY_RE.finditer(body or ""):
+        m = relay_marker(body)
+        if m:
             n = max(n, int(m.group(1)))
     return n
 
@@ -187,7 +206,8 @@ class Relay:
                 return None
             args = args if isinstance(args, dict) else {}
             if tool_name in TERMINAL_TOOLS:
-                st["done"] = True
+                if succeeded(result):  # a refused close leaves the card open: keep watching
+                    st["done"] = True
                 return None
             card = self.card()
             if not card:
@@ -198,10 +218,15 @@ class Relay:
             if tool_name == "kanban_comment" and st["armed"]:
                 body = str(args.get("body") or "")
                 tid = str(args.get("task_id") or self.task_id)
-                m = RELAY_RE.search(body.split("\n", 1)[0])
+                m = relay_marker(body)
                 if tid == self.task_id and m and not m.group(2) and '"comment_id"' in result:
+                    hop = st["hop"]
+                    if hop > s.max_hops:
+                        return result + cap_instruction(code, hop, self.task_id, st["why"], s.max_hops)
+                    if int(m.group(1)) != hop:  # a repeated number would never reach the cap
+                        return result + (f"\n\n{MARK} Not re-queued: post the handoff again with the first "
+                                         f"line exactly `{code}hd{hop} · RELAY`.")
                     st["done"] = True
-                    hop = int(m.group(1))
                     reason = f"card-relay {code}hd{hop}: handoff on card, fresh session continues"
                     try:
                         self.requeue_fn(self.task_id, reason, hop)
