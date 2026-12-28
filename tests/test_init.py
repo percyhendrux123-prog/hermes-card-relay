@@ -73,3 +73,11 @@ def test_outside_a_kanban_worker_nothing_happens(monkeypatch, tmp_path):
 def test_log_never_holds_comment_text(monkeypatch, tmp_path):
     relay(Ctx(), monkeypatch, tmp_path)
     assert "CARD-TEXT" not in (tmp_path / "plugin-data" / "card-relay" / "events.log").read_text()
+
+
+def test_outside_a_kanban_worker_settings_are_not_even_read(monkeypatch, tmp_path):
+    ctx = Ctx()
+    read = []
+    ctx.get_config = lambda k, d: read.append(k) or d
+    relay(ctx, monkeypatch, tmp_path, task="")
+    assert not read

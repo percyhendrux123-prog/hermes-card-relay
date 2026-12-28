@@ -228,3 +228,28 @@ def test_requeue_that_cannot_start_tells_the_worker():
     api(r, 130_000)
     tool(r)
     assert "Re-queue could not start" in say(r, "T1hd1 · RELAY")
+
+
+def test_enabled_setting_accepts_false_as_text():
+    for off in (False, "false", "0", "no", "off"):
+        assert core.Settings.from_getter(lambda k, d: off if k == "enabled" else None).enabled is False
+    assert core.Settings.from_getter(lambda k, d: None).enabled is True
+
+
+def test_relay_comment_before_the_limit_does_nothing():
+    r, calls, _ = mk()
+    api(r, 10_000)
+    assert say(r, "T1hd1 · RELAY\nDone: a") is None and not calls
+
+
+def test_cap_comment_is_never_requeued():
+    r, calls, _ = mk()
+    api(r, 130_000)
+    tool(r)
+    say(r, "T1hd1 · RELAY-CAP\nDone: a")
+    assert not calls
+
+
+def test_hop_number_is_at_most_four_digits():
+    assert core.last_hop(["T1hd99999 · RELAY"]) == 0
+    assert core.last_hop(["T1hd9999 · RELAY"]) == 9999
